@@ -1,0 +1,153 @@
+# name: test/sql/multi_file/multi_file_file_list_query.test
+# description: Test the file_list option: the files to read are the rows of a query
+# group: [multi_file]
+
+require parquet
+
+statement ok
+COPY (SELECT range::INTEGER i FROM range(3)) TO '{TEST_DIR}/fl_1.parquet'
+
+statement ok
+COPY (SELECT range::INTEGER + 10 i FROM range(2)) TO '{TEST_DIR}/fl_2.parquet'
+
+# the first column of the query holds the files, as paths
+query I
+SELECT i FROM read_parquet(file_list := 'SELECT ''{TEST_DIR}/fl_1.parquet'' f UNION ALL SELECT ''{TEST_DIR}/fl_2.parquet''') ORDER BY i
+----
+0
+1
+2
+10
+11
+
+# any query: here the files of a glob
+query I
+SELECT count(*) FROM read_parquet(file_list := 'SELECT file FROM glob(''{TEST_DIR}/fl_*.parquet'')')
+----
+5
+
+# or file structs, with open options and partition values
+statement ok
+CREATE TABLE files AS SELECT * FROM (VALUES
+	({'filename': '{TEST_DIR}/fl_1.parquet', 'partition_values': {'k': 1}}),
+	({'filename': '{TEST_DIR}/fl_2.parquet', 'partition_values': {'k': 2}})) t(file)
+
+query II
+SELECT k, count(*) FROM read_parquet(file_list := 'SELECT file FROM files') GROUP BY k ORDER BY k
+----
+1	3
+2	2
+
+# partition values prune files before they are opened
+query II
+EXPLAIN ANALYZE SELECT count(*) FROM read_parquet(file_list := 'SELECT file FROM files') WHERE k = 2
+----
+analyzed_plan	<REGEX>:.*Total Files Read.*1.*
+
+# the query runs in the transaction of the scan: it sees uncommitted changes
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM files WHERE file.partition_values.k = 1
+
+query I
+SELECT count(*) FROM read_parquet(file_list := 'SELECT file FROM files')
+----
+2
+
+statement ok
+ROLLBACK
+
+query I
+SELECT count(*) FROM read_parquet(file_list := 'SELECT file FROM files')
+----
+5
+
+# and the scan's transaction commits as usual afterwards
+statement ok
+BEGIN
+
+statement ok
+SELECT count(*) FROM read_parquet(file_list := 'SELECT file FROM files')
+
+statement ok
+INSERT INTO files VALUES ({'filename': '{TEST_DIR}/fl_2.parquet', 'partition_values': {'k': 3}})
+
+statement ok
+COMMIT
+
+query I
+SELECT count(*) FROM files
+----
+3
+
+# a second column holds further open options
+query I
+SELECT count(*) FROM read_parquet(file_list := 'SELECT ''{TEST_DIR}/fl_1.parquet'' f, MAP {''filter_query'': ''SELECT 1::BIGINT row_start, NULL::BIGINT row_end, NULL::BIT bits''} o')
+----
+2
+
+# a macro can wrap it
+statement ok
+CREATE MACRO my_scan(t) AS TABLE SELECT * FROM read_parquet(file_list := 'SELECT file FROM ' || t)
+
+query I
+SELECT count(*) FROM my_scan('files')
+----
+7
+
+# names resolve with the search path of the caller
+statement ok
+CREATE SCHEMA s
+
+statement ok
+CREATE TABLE s.only_one AS SELECT '{TEST_DIR}/fl_2.parquet' f
+
+statement ok
+SET schema = 's'
+
+query I
+SELECT count(*) FROM read_parquet(file_list := 'SELECT f FROM only_one')
+----
+2
+
+statement ok
+SET schema = 'main'
+
+# errors
+statement error
+SELECT * FROM read_parquet('{TEST_DIR}/fl_1.parquet', file_list := 'SELECT 1')
+----
+not both
+
+statement error
+SELECT * FROM read_parquet(file_list := 'SELECT 42')
+----
+must hold the files
+
+statement error
+SELECT * FROM read_parquet(file_list := 'SELECT 1; SELECT 2')
+----
+single SELECT statement
+
+statement error
+SELECT * FROM read_parquet(file_list := 'SELECT ''x'' WHERE false')
+----
+needs at least one file
+
+query I
+SELECT count(*) FROM read_parquet(file_list := 'SELECT ''x'' WHERE false', allow_empty := true)
+----
+0
+
+statement error
+SELECT * FROM read_parquet(file_list := 'SELECT NULL::VARCHAR')
+----
+NULL file
+
+# the readers without the option still need their path
+statement error
+SELECT * FROM read_parquet()
+----
+NULL

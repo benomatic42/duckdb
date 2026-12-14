@@ -9,6 +9,7 @@
 #pragma once
 
 #include "duckdb/common/multi_file/multi_file_reader.hpp"
+#include "duckdb/common/multi_file/query_multi_file_list.hpp"
 #include "duckdb/function/partition_stats.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database.hpp"
@@ -279,12 +280,35 @@ public:
 			}
 		}
 
-		auto file_list = multi_file_reader->CreateFileList(context, input.inputs[0], glob_input);
+		shared_ptr<MultiFileList> file_list;
+		auto file_list_query = input.named_parameters.find(Identifier(QueryMultiFileList::FILE_LIST_OPTION));
+		if (file_list_query != input.named_parameters.end()) {
+			// the files are the rows of a query instead of the paths or globs given
+			if (!input.inputs.empty() && !input.inputs[0].IsNull()) {
+				throw BinderException("%s takes either the files to read or a %s query, not both",
+				                      input.table_function.GetDefinition()->name, QueryMultiFileList::FILE_LIST_OPTION);
+			}
+			if (file_list_query->second.IsNull() || file_list_query->second.type().id() != LogicalTypeId::VARCHAR) {
+				throw BinderException("%s expects the %s option to be a query (a VARCHAR)",
+				                      input.table_function.GetDefinition()->name, QueryMultiFileList::FILE_LIST_OPTION);
+			}
+			file_list = make_shared_ptr<QueryMultiFileList>(context, StringValue::Get(file_list_query->second));
+			if (file_list->GetExpandResult() == FileExpandResult::NO_FILES && !glob_input.AllowsEmpty()) {
+				throw IOException("%s needs at least one file to read: the %s query produced none",
+				                  input.table_function.GetDefinition()->name, QueryMultiFileList::FILE_LIST_OPTION);
+			}
+		} else {
+			file_list = multi_file_reader->CreateFileList(context, input.inputs[0], glob_input);
+		}
 
 		interface->InitializeInterface(context, *multi_file_reader, *file_list);
 
 		auto options = interface->InitializeOptions(context, input.info);
 		for (auto &kv : input.named_parameters) {
+			if (kv.first == QueryMultiFileList::FILE_LIST_OPTION) {
+				// the file list was created from it above
+				continue;
+			}
 			if (multi_file_reader->ParseOption(kv.first, kv.second, file_options, context)) {
 				continue;
 			}

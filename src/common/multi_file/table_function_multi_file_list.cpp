@@ -12,8 +12,13 @@
 
 namespace duckdb {
 
-static bool IsOptionsColumn(const LogicalType &type) {
+bool TableFunctionMultiFileList::IsOptionsColumn(const LogicalType &type) {
 	return type.id() == LogicalTypeId::MAP && MapType::KeyType(type).id() == LogicalTypeId::VARCHAR;
+}
+
+bool TableFunctionMultiFileList::IsFileColumn(const LogicalType &type) {
+	return type.id() == LogicalTypeId::VARCHAR || type.id() == LogicalTypeId::STRUCT ||
+	       type.id() == LogicalTypeId::VARIANT;
 }
 
 static vector<OpenFileInfo> GetInputFiles(const vector<Value> &inputs, const Identifier &function_name) {
@@ -128,18 +133,23 @@ void TableFunctionMultiFileList::InitializeFunction() const {
 }
 
 void TableFunctionMultiFileList::ReadFiles(DataChunk &output) const {
+	AppendFiles(output, function.name, "Table function " + function.name.GetIdentifierName(), expanded_files);
+}
+
+void TableFunctionMultiFileList::AppendFiles(DataChunk &output, const Identifier &name, const string &source,
+                                             vector<OpenFileInfo> &expanded_files) {
 	auto start = expanded_files.size();
 	auto &files = output.data[0];
 	if (files.GetType().id() == LogicalTypeId::VARCHAR) {
 		for (auto entry : files.Values<string_t>()) {
 			if (!entry.IsValid()) {
-				throw InvalidInputException("Table function %s produced a NULL file", function.name);
+				throw InvalidInputException("%s produced a NULL file", source);
 			}
 			expanded_files.emplace_back(entry.GetValue().GetString());
 		}
 	} else {
 		for (idx_t row_idx = 0; row_idx < output.size(); row_idx++) {
-			expanded_files.push_back(OpenFileInfo::FromValue(files.GetValue(row_idx), function.name));
+			expanded_files.push_back(OpenFileInfo::FromValue(files.GetValue(row_idx), name));
 		}
 	}
 	if (output.ColumnCount() < 2 || !IsOptionsColumn(output.data[1].GetType())) {

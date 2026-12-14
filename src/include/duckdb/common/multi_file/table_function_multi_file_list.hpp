@@ -41,6 +41,16 @@ public:
 	//! Displays the files the function was called with (e.g. the globs), rather than the files they expand to
 	vector<OpenFileInfo> GetDisplayFileList(optional_idx max_files = optional_idx()) const override;
 
+	//! Whether a column of this type can hold the files of a file list: a VARCHAR path, or a file STRUCT or VARIANT
+	static bool IsFileColumn(const LogicalType &type);
+	//! Whether a column of this type can hold the options to open the files with: a MAP(VARCHAR, ...)
+	static bool IsOptionsColumn(const LogicalType &type);
+	//! Appends the files of a chunk of a file list to `files`: the first column holds the files, an optional second
+	//! column of a MAP(VARCHAR, ...) type (further) options to open them with. `name` and `source` name the list in
+	//! errors
+	static void AppendFiles(DataChunk &chunk, const Identifier &name, const string &source,
+	                        vector<OpenFileInfo> &files);
+
 protected:
 	bool ExpandNextPath() const override;
 

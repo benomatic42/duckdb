@@ -133,6 +133,10 @@ void MultiFileReader::AddParameters(TableFunction &table_function, MultiFilePara
 			    .Add("column_statistics", LogicalTypeId::ANY);
 		}
 		options.Add("allow_empty", LogicalType::BOOLEAN);
+		if (which == MultiFileParameters::ALL) {
+			// a query whose rows are the files to read, in place of the path
+			options.Add("file_list", LogicalType::VARCHAR);
+		}
 	};
 	// a reader can declare its own options before or after these
 	auto &signature = table_function.GetSignature();
@@ -540,7 +544,8 @@ bool MultiFileReader::IsOption(const Identifier &key) {
 	                                                     "hive_type",
 	                                                     "bound_schema",
 	                                                     "schema",
-	                                                     "file_row_number"};
+	                                                     "file_row_number",
+	                                                     "file_list"};
 	return StaticStringSet(OPTION_NAMES).Contains(key);
 }
 
@@ -1045,7 +1050,11 @@ TablePartitionInfo MultiFileReader::GetPartitionInfo(ClientContext &context, con
 
 TableFunctionSet MultiFileReader::CreateFunctionSet(TableFunction table_function) {
 	TableFunctionSet function_set {table_function.name};
-	function_set.AddFunction(table_function);
+	// the path can be left out when the files are the rows of a file_list query - on one overload only, so that a call
+	// without a path is not ambiguous
+	auto path_function = table_function;
+	path_function.GetSignature().GetParameter(0).SetDefaultValue(Value(LogicalType::VARCHAR));
+	function_set.AddFunction(std::move(path_function));
 	D_ASSERT(table_function.GetSignature().GetPositionalParameterCount() > 0 &&
 	         table_function.GetSignature().GetParameter(0).GetType() == LogicalType::VARCHAR);
 	// the list variant takes ANY as its child type: a file is either a path (VARCHAR) or a STRUCT/VARIANT
