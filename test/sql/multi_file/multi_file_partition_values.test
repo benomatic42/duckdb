@@ -1,0 +1,138 @@
+# name: test/sql/multi_file/multi_file_partition_values.test
+# description: Test the partition_values open option: partition values given in the file list instead of in the path
+# group: [multi_file]
+
+require parquet
+
+statement ok
+COPY (SELECT range::INTEGER i FROM range(3)) TO '{TEST_DIR}/pv_1.parquet'
+
+statement ok
+COPY (SELECT range::INTEGER + 10 i FROM range(2)) TO '{TEST_DIR}/pv_2.parquet'
+
+# the fields of a partition_values STRUCT become columns, with the types of the values
+query III
+SELECT i, d, k FROM read_parquet([
+	{'filename': '{TEST_DIR}/pv_1.parquet', 'partition_values': {'d': DATE '2026-01-01', 'k': 1}},
+	{'filename': '{TEST_DIR}/pv_2.parquet', 'partition_values': {'d': DATE '2026-01-02', 'k': 2}}]) ORDER BY i
+----
+0	2026-01-01	1
+1	2026-01-01	1
+2	2026-01-01	1
+10	2026-01-02	2
+11	2026-01-02	2
+
+query II
+SELECT typeof(d), typeof(k) FROM read_parquet([
+	{'filename': '{TEST_DIR}/pv_1.parquet', 'partition_values': {'d': DATE '2026-01-01', 'k': 1}}]) LIMIT 1
+----
+DATE	INTEGER
+
+# a filter on a partition column skips files before they are opened
+query II
+EXPLAIN ANALYZE SELECT count(*) FROM read_parquet([
+	{'filename': '{TEST_DIR}/pv_1.parquet', 'partition_values': {'k': 1}},
+	{'filename': '{TEST_DIR}/pv_2.parquet', 'partition_values': {'k': 2}}]) WHERE k = 2
+----
+analyzed_plan	<REGEX>:.*Total Files Read.*1.*
+
+query I
+SELECT count(*) FROM read_parquet([
+	{'filename': '{TEST_DIR}/pv_1.parquet', 'partition_values': {'k': 1}},
+	{'filename': '{TEST_DIR}/pv_2.parquet', 'partition_values': {'k': 2}}]) WHERE k = 2
+----
+2
+
+# a NULL value is a NULL partition
+query II
+SELECT DISTINCT k, typeof(k) FROM read_parquet([
+	{'filename': '{TEST_DIR}/pv_1.parquet', 'partition_values': {'k': NULL::INTEGER}},
+	{'filename': '{TEST_DIR}/pv_2.parquet', 'partition_values': {'k': 2}}]) ORDER BY k NULLS FIRST
+----
+NULL	INTEGER
+2	INTEGER
+
+# strings are taken as they are: no escaping is needed, and characters of a path do not split them
+query I
+SELECT DISTINCT s FROM read_parquet([
+	{'filename': '{TEST_DIR}/pv_1.parquet', 'partition_values': {'s': 'a/b=c d%20e'}}])
+----
+a/b=c d%20e
+
+# the empty string stays a VARCHAR value
+query I
+SELECT DISTINCT s = '' FROM read_parquet([
+	{'filename': '{TEST_DIR}/pv_1.parquet', 'partition_values': {'s': ''}}])
+----
+true
+
+# a MAP gives untyped values: their types are detected as for a path
+query II
+SELECT DISTINCT k, typeof(k) FROM read_parquet([
+	{'filename': '{TEST_DIR}/pv_1.parquet', 'partition_values': MAP {'k': '7'}}])
+----
+7	BIGINT
+
+# hive_types sets the type
+query II
+SELECT DISTINCT k, typeof(k) FROM read_parquet([
+	{'filename': '{TEST_DIR}/pv_1.parquet', 'partition_values': MAP {'k': '7'}}], hive_types := {'k': SMALLINT})
+----
+7	SMALLINT
+
+# the values take the place of the partitions in the path
+statement ok
+COPY (SELECT 1 i, 1 p) TO '{TEST_DIR}/pv_hive' (FORMAT parquet, PARTITION_BY (p))
+
+query II
+SELECT i, q FROM read_parquet([{'filename': '{TEST_DIR}/pv_hive/p=1/data_0.parquet', 'partition_values': {'q': 5}}])
+----
+1	5
+
+# hive_partitioning = false turns them off
+query I
+SELECT * FROM read_parquet([{'filename': '{TEST_DIR}/pv_1.parquet', 'partition_values': {'k': 1}}],
+	hive_partitioning := false) ORDER BY i
+----
+0
+1
+2
+
+# a list of structs is typed by unifying them: a column one file does not give is NULL for that file
+query III
+SELECT i, j, k FROM read_parquet([
+	{'filename': '{TEST_DIR}/pv_1.parquet', 'partition_values': {'k': 1}},
+	{'filename': '{TEST_DIR}/pv_2.parquet', 'partition_values': {'j': 2}}]) WHERE i IN (0, 10) ORDER BY i
+----
+0	NULL	1
+10	2	NULL
+
+# a MAP has no such unification: every file must have the same partition columns
+statement error
+SELECT * FROM read_parquet([
+	{'filename': '{TEST_DIR}/pv_1.parquet', 'partition_values': MAP {'k': '1'}},
+	{'filename': '{TEST_DIR}/pv_2.parquet', 'partition_values': MAP {'j': '2'}}], hive_partitioning := true)
+----
+Hive partition mismatch
+
+# a column of the file is replaced by the partition value, as for a path
+query I
+SELECT DISTINCT i FROM read_parquet([{'filename': '{TEST_DIR}/pv_1.parquet', 'partition_values': {'i': 99}}])
+----
+99
+
+# the option must be a STRUCT or a MAP with VARCHAR keys
+statement error
+SELECT * FROM read_parquet([{'filename': '{TEST_DIR}/pv_1.parquet', 'partition_values': 42}])
+----
+must be a STRUCT or a MAP
+
+# it combines with a filter query
+query II
+SELECT i, k FROM read_parquet([{
+	'filename': '{TEST_DIR}/pv_1.parquet',
+	'partition_values': {'k': 1},
+	'filter_query': 'SELECT 1::BIGINT row_start, NULL::BIGINT row_end, NULL::BIT bits'}]) ORDER BY i
+----
+1	1
+2	1

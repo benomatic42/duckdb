@@ -733,10 +733,10 @@ void MultiFileReader::BindOptions(MultiFileOptions &options, MultiFileList &file
 	// Add generated constant columns from hive partitioning scheme
 	if (options.hive_partitioning) {
 		D_ASSERT(files.GetExpandResult() != FileExpandResult::NO_FILES);
-		auto partitions = HivePartitioning::Parse(files.GetFirstFile().path);
+		auto partitions = HivePartitioning::Parse(files.GetFirstFile());
 		// verify that all files have the same hive partitioning scheme
 		for (const auto &file : files.Files()) {
-			auto file_partitions = HivePartitioning::Parse(file.path);
+			auto file_partitions = HivePartitioning::Parse(file);
 			for (auto &part_info : partitions) {
 				if (file_partitions.find(part_info.first) == file_partitions.end()) {
 					string error = "Hive partition mismatch between file \"%s\" and \"%s\": key \"%s\" not found";
@@ -817,13 +817,13 @@ void MultiFileReader::GetVirtualColumns(ClientContext &context, MultiFileReaderB
 
 // Resolves `column_id` to a Value from info known without opening the file: filename, file_index,
 // or hive partitioning columns. `hive_partitions` is a caller-owned lazy cache.
-static bool TryResolvePreOpenConstant(column_t column_id, const string &file_path, idx_t file_list_idx,
+static bool TryResolvePreOpenConstant(column_t column_id, const OpenFileInfo &file, idx_t file_list_idx,
                                       const MultiFileReaderBindData &reader_bind, const MultiFileOptions &file_options,
                                       ClientContext &context, std::map<string, string> &hive_partitions,
                                       bool &hive_partitions_parsed, Value &out_constant) {
 	if ((reader_bind.filename_idx.IsValid() && column_id == reader_bind.filename_idx.GetIndex()) ||
 	    column_id == MultiFileReader::COLUMN_IDENTIFIER_FILENAME) {
-		out_constant = Value(file_path);
+		out_constant = Value(file.path);
 		return true;
 	}
 	if (column_id == MultiFileReader::COLUMN_IDENTIFIER_FILE_INDEX) {
@@ -837,7 +837,7 @@ static bool TryResolvePreOpenConstant(column_t column_id, const string &file_pat
 		return false;
 	}
 	if (!hive_partitions_parsed) {
-		hive_partitions = HivePartitioning::Parse(file_path);
+		hive_partitions = HivePartitioning::Parse(file);
 		hive_partitions_parsed = true;
 	}
 	auto entry = hive_partitions.find(hp->value);
@@ -855,7 +855,6 @@ void MultiFileReader::FinalizeBind(MultiFileReaderData &reader_data, const Multi
                                    optional_ptr<MultiFileReaderGlobalState> global_state) {
 	// create a map of name -> column index
 	auto &local_columns = reader_data.reader->GetColumns();
-	auto &filename = reader_data.reader->GetFileName();
 	case_insensitive_map_t<idx_t> name_map;
 	// a column a file lacks is read as NULL when the schema is a union of the files - a schema given up front instead
 	// says what such a column is read as, which the column mapper takes care of
@@ -873,8 +872,8 @@ void MultiFileReader::FinalizeBind(MultiFileReaderData &reader_data, const Multi
 		auto global_idx = MultiFileGlobalIndex(i);
 		auto &col_id = global_column_ids[i];
 		auto column_id = col_id.GetPrimaryIndex();
-		if (TryResolvePreOpenConstant(column_id, filename, reader_data.reader->file_list_idx.GetIndex(), options,
-		                              file_options, context, hive_partitions, hive_partitions_parsed,
+		if (TryResolvePreOpenConstant(column_id, reader_data.reader->file, reader_data.reader->file_list_idx.GetIndex(),
+		                              options, file_options, context, hive_partitions, hive_partitions_parsed,
 		                              pre_open_constant)) {
 			reader_data.constant_map.Add(global_idx, pre_open_constant);
 			continue;
@@ -1271,7 +1270,7 @@ bool MultiFileReader::CanSkipFileFromFilters(ClientContext &context, const OpenF
 		auto projection_idx = it.GetIndex().GetIndex();
 		D_ASSERT(projection_idx < global_column_ids.size());
 		auto column_id = global_column_ids[projection_idx].GetPrimaryIndex();
-		if (!TryResolvePreOpenConstant(column_id, file.path, file_list_idx, reader_bind, file_options, context,
+		if (!TryResolvePreOpenConstant(column_id, file, file_list_idx, reader_bind, file_options, context,
 		                               hive_partitions, hive_partitions_parsed, constant)) {
 			continue;
 		}
@@ -1358,14 +1357,14 @@ void UnionByName::CombineUnionTypes(const vector<string> &col_names, const vecto
 
 bool MultiFileOptions::AutoDetectHivePartitioningInternal(MultiFileList &files, ClientContext &context) {
 	auto first_file = files.GetFirstFile();
-	auto partitions = HivePartitioning::Parse(first_file.path);
+	auto partitions = HivePartitioning::Parse(first_file);
 	if (partitions.empty()) {
 		// no partitions found in first file
 		return false;
 	}
 
 	for (const auto &file : files.Files()) {
-		auto new_partitions = HivePartitioning::Parse(file.path);
+		auto new_partitions = HivePartitioning::Parse(file);
 		if (new_partitions.size() != partitions.size()) {
 			// partition count mismatch
 			return false;
@@ -1386,10 +1385,12 @@ void MultiFileOptions::AutoDetectHiveTypesInternal(MultiFileList &files, ClientC
 
 	unordered_map<string, LogicalType> detected_types;
 	for (const auto &file : files.Files()) {
-		auto partitions = HivePartitioning::Parse(file.path);
+		auto partitions = HivePartitioning::Parse(file);
 		if (partitions.empty()) {
 			return;
 		}
+		// the typed values of a file's partition_values option keep their type
+		auto value_types = HivePartitioning::GetPartitionValueTypes(file);
 
 		for (auto &part : partitions) {
 			const string &name = part.first;
@@ -1401,12 +1402,17 @@ void MultiFileOptions::AutoDetectHiveTypesInternal(MultiFileList &files, ClientC
 				continue; // don't update detected_types for this partition/file
 			}
 			LogicalType detected_type = LogicalType::VARCHAR;
-			Value value(HivePartitioning::Unescape(part.second));
-			for (auto &candidate : candidates) {
-				const bool success = value.TryCastAs(context, candidate, nullptr, true).has_value();
-				if (success) {
-					detected_type = candidate;
-					break;
+			auto value_type = value_types.find(name);
+			if (value_type != value_types.end()) {
+				detected_type = value_type->second;
+			} else {
+				Value value(HivePartitioning::Unescape(part.second));
+				for (auto &candidate : candidates) {
+					const bool success = value.TryCastAs(context, candidate, nullptr, true).has_value();
+					if (success) {
+						detected_type = candidate;
+						break;
+					}
 				}
 			}
 			auto entry = detected_types.find(name);

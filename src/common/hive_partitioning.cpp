@@ -28,8 +28,9 @@ struct PartitioningColumnValue {
 };
 
 static unordered_map<ProjectionIndex, PartitioningColumnValue>
-GetKnownColumnValues(const string &filename, const HivePartitioningFilterInfo &filter_info) {
+GetKnownColumnValues(const OpenFileInfo &file, const HivePartitioningFilterInfo &filter_info) {
 	unordered_map<ProjectionIndex, PartitioningColumnValue> result;
+	auto &filename = file.path;
 
 	auto &column_map = filter_info.column_map;
 	if (filter_info.filename_enabled) {
@@ -40,7 +41,7 @@ GetKnownColumnValues(const string &filename, const HivePartitioningFilterInfo &f
 	}
 
 	if (filter_info.hive_enabled) {
-		auto partitions = HivePartitioning::Parse(filename);
+		auto partitions = HivePartitioning::Parse(file);
 		for (auto &partition : partitions) {
 			auto lookup_column_id = column_map.find(Identifier(partition.first));
 			if (lookup_column_id != column_map.end()) {
@@ -294,6 +295,89 @@ std::map<string, string> HivePartitioning::Parse(const string &filename) {
 	return result;
 }
 
+//! Calls the callback for every (column, value) of the partition_values option of a file - returns false if the file
+//! has no such option
+template <class CALLBACK>
+static bool ForEachPartitionValue(const OpenFileInfo &file, CALLBACK &&callback) {
+	if (!file.extended_info) {
+		return false;
+	}
+	auto &options = file.extended_info->options;
+	auto entry = options.find(HivePartitioning::PARTITION_VALUES_OPTION);
+	if (entry == options.end() || entry->second.IsNull()) {
+		return false;
+	}
+	auto value = entry->second;
+	if (value.type().id() == LogicalTypeId::VARIANT) {
+		value = VariantValue::GetValue(value);
+	}
+	switch (value.type().id()) {
+	case LogicalTypeId::STRUCT: {
+		auto &child_types = StructType::GetChildTypes(value.type());
+		auto &children = StructValue::GetChildren(value);
+		for (idx_t child_idx = 0; child_idx < children.size(); child_idx++) {
+			callback(child_types[child_idx].first.GetIdentifierName(), children[child_idx]);
+		}
+		return true;
+	}
+	case LogicalTypeId::MAP:
+	case LogicalTypeId::LIST: {
+		// a MAP that went through a VARIANT - as the options of a file list of files with differing options do - comes
+		// back as a list of key/value structs
+		auto is_map = value.type().id() == LogicalTypeId::MAP;
+		auto &entry_type = ListType::GetChildType(value.type());
+		if (entry_type.id() != LogicalTypeId::STRUCT || StructType::GetChildCount(entry_type) != 2 ||
+		    StructType::GetChildName(entry_type, 0).GetIdentifierName() != "key" ||
+		    StructType::GetChildName(entry_type, 1).GetIdentifierName() != "value" ||
+		    StructType::GetChildType(entry_type, 0).id() != LogicalTypeId::VARCHAR) {
+			break;
+		}
+		auto &entries = is_map ? MapValue::GetChildren(value) : ListValue::GetChildren(value);
+		for (auto &key_value : entries) {
+			auto &pair = StructValue::GetChildren(key_value);
+			if (pair[0].IsNull()) {
+				throw InvalidInputException("The \"%s\" of file %s has a NULL partition column name",
+				                            HivePartitioning::PARTITION_VALUES_OPTION, file.path);
+			}
+			callback(StringValue::Get(pair[0]), pair[1]);
+		}
+		return true;
+	}
+	default:
+		break;
+	}
+	throw InvalidInputException("The \"%s\" of file %s must be a STRUCT or a MAP(VARCHAR, ...), not %s",
+	                            HivePartitioning::PARTITION_VALUES_OPTION, file.path, value.type().ToString());
+}
+
+std::map<string, string> HivePartitioning::Parse(const OpenFileInfo &file) {
+	std::map<string, string> result;
+	auto has_values = ForEachPartitionValue(file, [&](const string &column, const Value &value) {
+		// in the form of a path, so the values take the same route as those parsed from a path
+		auto text = value.IsNull() ? string(DEFAULT_PARTITION_NAME) : EscapeValue(value.ToString());
+		if (!result.insert(make_pair(column, std::move(text))).second) {
+			throw InvalidInputException("The \"%s\" of file %s has partition column \"%s\" twice",
+			                            PARTITION_VALUES_OPTION, file.path, column);
+		}
+	});
+	if (!has_values) {
+		return Parse(file.path);
+	}
+	return result;
+}
+
+std::map<string, LogicalType> HivePartitioning::GetPartitionValueTypes(const OpenFileInfo &file) {
+	std::map<string, LogicalType> result;
+	ForEachPartitionValue(file, [&](const string &column, const Value &value) {
+		auto &type = value.type();
+		if (type.id() == LogicalTypeId::SQLNULL || type.id() == LogicalTypeId::VARCHAR || value.IsNull()) {
+			return;
+		}
+		result.insert(make_pair(column, type));
+	});
+	return result;
+}
+
 Value HivePartitioning::GetValue(ClientContext &context, const string &key, const string &str_val,
                                  const LogicalType &type) {
 	string unescaped;
@@ -335,7 +419,7 @@ void HivePartitioning::ApplyFiltersToFileList(ClientContext &context, vector<Ope
 	vector<unordered_map<ProjectionIndex, PartitioningColumnValue>> known_values;
 	known_values.reserve(files.size());
 	for (auto &file : files) {
-		known_values.push_back(GetKnownColumnValues(file.path, filter_info));
+		known_values.push_back(GetKnownColumnValues(file, filter_info));
 	}
 	vector<vector<PartitionFilterResult>> filter_results;
 	for (auto &filter : filters) {

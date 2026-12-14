@@ -30,10 +30,19 @@ class HivePartitioning {
 public:
 	//! The directory name that is written for a NULL partition value
 	static constexpr const char *DEFAULT_PARTITION_NAME = "__HIVE_DEFAULT_PARTITION__";
+	//! The open option of a file in a file list that holds its partition values, as a STRUCT or a MAP(VARCHAR, ...) of
+	//! the values by partition column. A file with the option takes its partitions from it instead of from its path
+	static constexpr const char *PARTITION_VALUES_OPTION = "partition_values";
 
 public:
 	//! Parse a filename that follows the hive partitioning scheme
 	DUCKDB_API static std::map<string, string> Parse(const string &filename);
+	//! The partitions of a file: those of its partition_values option if it has one, else those of its path. The values
+	//! of the option are given in the form of a path (escaped, NULL as DEFAULT_PARTITION_NAME)
+	DUCKDB_API static std::map<string, string> Parse(const OpenFileInfo &file);
+	//! The types of the partition values the partition_values option of a file gives - empty if it has no such option.
+	//! A VARCHAR or NULL value gives no type: its type is detected as for a path
+	DUCKDB_API static std::map<string, LogicalType> GetPartitionValueTypes(const OpenFileInfo &file);
 	//! Prunes a list of filenames based on a set of filters, can be used by TableFunctions in the
 	//! pushdown_complex_filter function to skip files with filename-based filters. Also removes the filters that always
 	//! evaluate to true.
