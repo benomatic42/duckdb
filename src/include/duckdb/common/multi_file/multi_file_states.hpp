@@ -36,6 +36,8 @@ struct MultiFileReaderBindData {
 	vector<MultiFileColumnDefinition> schema;
 	//! The method used to map local -> global columns
 	MultiFileColumnMappingMode mapping = MultiFileColumnMappingMode::BY_NAME;
+	//! Whether naive timestamps of the files are read as UTC instants, see MultiFileOptions::naive_timestamps_as_utc
+	bool naive_timestamps_as_utc = false;
 
 	DUCKDB_API void Serialize(Serializer &serializer) const;
 	DUCKDB_API static MultiFileReaderBindData Deserialize(Deserializer &deserializer);

@@ -183,6 +183,10 @@ public:
 	                                     const vector<ColumnIndex> &global_column_ids, ClientContext &context,
 	                                     optional_ptr<MultiFileReaderGlobalState> global_state);
 
+	//! Replaces the casts of naive timestamps to TIMESTAMP WITH TIME ZONE in an expression by the built-in casts, which
+	//! read them as UTC instants (see MultiFileOptions::naive_timestamps_as_utc)
+	DUCKDB_API static void CastNaiveTimestampsAsUtc(unique_ptr<Expression> &expr);
+
 	//! Create all required mappings from the global types/names to the file-local types/names
 	DUCKDB_API virtual ReaderInitializeType
 	CreateMapping(ClientContext &context, MultiFileReaderData &reader_data,

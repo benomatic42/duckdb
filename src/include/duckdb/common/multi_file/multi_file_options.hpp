@@ -47,6 +47,10 @@ struct MultiFileOptions {
 	//! Whether to add a "file_row_number" column with the row number of each row within its file - it is read from the
 	//! row number virtual column of the reader
 	bool file_row_number = false;
+	//! Whether a timestamp without a time zone in a file (TIMESTAMP, TIMESTAMP_NS - e.g. Spark's INT96) is a UTC
+	//! instant when the scan reads it as TIMESTAMP WITH TIME ZONE: it is reinterpreted, not converted through the
+	//! session time zone. Formats that store instants in naive timestamps (Delta, Iceberg) set it
+	bool naive_timestamps_as_utc = false;
 	//! (Optional) Column statistics given by the "column_statistics" option: a MAP of column key to a MAP of statistic
 	//! name to its value as text - "min", "max", "count", "null_count" and "distinct_count" - the shape
 	//! COPY ... (RETURN_STATS) reports them in, keys included: a quoted column path, "s"."x" for a struct field,

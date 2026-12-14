@@ -16,6 +16,9 @@
 #include "duckdb/common/multi_file/multi_file_column_mapper.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
+#include "duckdb/common/type_visitor.hpp"
+#include "duckdb/function/cast/cast_function_set.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/common/exception/parser_exception.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -130,6 +133,7 @@ void MultiFileReader::AddParameters(TableFunction &table_function, MultiFilePara
 			    .Add("hive_types_autocast", LogicalType::BOOLEAN)
 			    .Add("schema", LogicalTypeId::ANY)
 			    .Add("file_row_number", LogicalType::BOOLEAN)
+			    .Add("naive_timestamps_as_utc", LogicalType::BOOLEAN)
 			    .Add("column_statistics", LogicalTypeId::ANY);
 		}
 		options.Add("allow_empty", LogicalType::BOOLEAN);
@@ -545,6 +549,7 @@ bool MultiFileReader::IsOption(const Identifier &key) {
 	                                                     "bound_schema",
 	                                                     "schema",
 	                                                     "file_row_number",
+	                                                     "naive_timestamps_as_utc",
 	                                                     "file_list"};
 	return StaticStringSet(OPTION_NAMES).Contains(key);
 }
@@ -640,6 +645,11 @@ bool MultiFileReader::ParseOption(const Identifier &key, const Value &val, Multi
 			throw InvalidInputException("Cannot use NULL as argument for %s", key);
 		}
 		options.file_row_number = BooleanValue::Get(val);
+	} else if (key == "naive_timestamps_as_utc") {
+		if (val.IsNull()) {
+			throw InvalidInputException("Cannot use NULL as argument for %s", key);
+		}
+		options.naive_timestamps_as_utc = BooleanValue::Get(val);
 	} else {
 		throw InternalException("MultiFileReader::ParseOption: option %s is declared in IsOption but not parsed", key);
 	}
@@ -693,6 +703,7 @@ bool MultiFileReader::Bind(MultiFileOptions &options, MultiFileList &files, vect
 
 void MultiFileReader::BindOptions(MultiFileOptions &options, MultiFileList &files, vector<LogicalType> &return_types,
                                   vector<Identifier> &names, MultiFileReaderBindData &bind_data) {
+	bind_data.naive_timestamps_as_utc = options.naive_timestamps_as_utc;
 	const bool has_bound_schema = !options.bound_schema.empty();
 	if (has_bound_schema) {
 		// Roles bind directly to their final declared positions; the physical reader's schema is unchanged.
@@ -913,6 +924,32 @@ MultiFileReader::InitializeGlobalState(ClientContext &context, const MultiFileOp
 	return nullptr;
 }
 
+static bool IsNaiveTimestamp(const LogicalType &type) {
+	return type.id() == LogicalTypeId::TIMESTAMP || type.id() == LogicalTypeId::TIMESTAMP_NS;
+}
+
+//! Replaces the casts of naive timestamps to TIMESTAMP WITH TIME ZONE - those of nested values holding them included -
+//! by the built-in casts, which take a naive timestamp as a UTC instant: a cast registered by an extension (ICU)
+//! converts it through the session time zone instead
+void MultiFileReader::CastNaiveTimestampsAsUtc(unique_ptr<Expression> &expr) {
+	if (BoundCastExpression::IsCast(*expr)) {
+		auto &cast = expr->Cast<BoundFunctionExpression>();
+		auto target = BoundCastExpression::TargetType(cast);
+		if (TypeVisitor::Contains(BoundCastExpression::SourceType(cast), IsNaiveTimestamp) &&
+		    TypeVisitor::Contains(target, LogicalTypeId::TIMESTAMP_TZ)) {
+			auto try_cast = BoundCastExpression::IsTryCast(cast);
+			auto &child = BoundCastExpression::ChildMutable(cast);
+			CastFunctionSet default_casts;
+			auto get_input = GetCastFunctionInput::Default();
+			get_input.query_location = child->GetQueryLocation();
+			auto bound_cast = default_casts.GetCastFunction(child->GetReturnType(), target, get_input);
+			expr = BoundCastExpression::Create(std::move(child), target, std::move(bound_cast), try_cast);
+		}
+	}
+	ExpressionIterator::EnumerateChildren(*expr,
+	                                      [&](unique_ptr<Expression> &child) { CastNaiveTimestampsAsUtc(child); });
+}
+
 ReaderInitializeType
 MultiFileReader::CreateMapping(ClientContext &context, MultiFileReaderData &reader_data,
                                const vector<MultiFileColumnDefinition> &global_columns,
@@ -921,7 +958,16 @@ MultiFileReader::CreateMapping(ClientContext &context, MultiFileReaderData &read
                                const virtual_column_map_t &virtual_columns, MultiFileColumnMappingMode mapping_mode) {
 	MultiFileColumnMapper column_mapper(context, *this, reader_data, global_columns, global_column_ids, filters,
 	                                    multi_file_list, virtual_columns);
-	return column_mapper.CreateMapping(mapping_mode);
+	auto result = column_mapper.CreateMapping(mapping_mode);
+	if (bind_data.naive_timestamps_as_utc) {
+		for (auto &expr : reader_data.expressions) {
+			CastNaiveTimestampsAsUtc(expr);
+		}
+		for (auto &entry : reader_data.reader->expression_map) {
+			CastNaiveTimestampsAsUtc(entry.second.expression);
+		}
+	}
+	return result;
 }
 
 ReaderInitializeType MultiFileReader::CreateMapping(

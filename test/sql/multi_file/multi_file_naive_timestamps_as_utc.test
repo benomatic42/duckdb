@@ -1,0 +1,56 @@
+# name: test/sql/multi_file/multi_file_naive_timestamps_as_utc.test
+# description: Test naive_timestamps_as_utc: a timestamp without a time zone read as TIMESTAMPTZ is a UTC instant
+# group: [multi_file]
+
+require parquet
+
+require icu
+
+statement ok
+SET TimeZone = 'America/New_York'
+
+statement ok
+COPY (SELECT TIMESTAMP '2026-01-01 12:00:00' ts, {'t': TIMESTAMP '2026-01-01 12:00:00'} s,
+	[TIMESTAMP_NS '2026-01-01 12:00:00'] l) TO '{TEST_DIR}/naive.parquet'
+
+# by default the cast goes through the session time zone
+query I
+SELECT ts::VARCHAR FROM read_parquet('{TEST_DIR}/naive.parquet', schema := map {
+	'ts': {name: 'ts', type: 'TIMESTAMPTZ', default_value: NULL}})
+----
+2026-01-01 12:00:00-05
+
+# with the option the value is the instant it says in UTC
+query I
+SELECT ts::VARCHAR FROM read_parquet('{TEST_DIR}/naive.parquet', naive_timestamps_as_utc := true, schema := map {
+	'ts': {name: 'ts', type: 'TIMESTAMPTZ', default_value: NULL}})
+----
+2026-01-01 07:00:00-05
+
+# nested values too, when the column is read whole
+# FIXME: a field extract pushed into the parquet reader (s.t) casts inside the reader, which the option does not reach
+query II
+SELECT s::VARCHAR, l::VARCHAR FROM read_parquet('{TEST_DIR}/naive.parquet', naive_timestamps_as_utc := true,
+	schema := map {
+	's': {name: 's', type: 'STRUCT(t TIMESTAMPTZ)', default_value: NULL},
+	'l': {name: 'l', type: 'TIMESTAMPTZ[]', default_value: NULL}})
+----
+{'t': '2026-01-01 07:00:00-05'}	['2026-01-01 07:00:00-05']
+
+# a filter on the column sees the same value
+query I
+SELECT count(*) FROM read_parquet('{TEST_DIR}/naive.parquet', naive_timestamps_as_utc := true, schema := map {
+	'ts': {name: 'ts', type: 'TIMESTAMPTZ', default_value: NULL}}) WHERE ts = TIMESTAMPTZ '2026-01-01 12:00:00+00'
+----
+1
+
+# columns read as naive timestamps are not changed
+query I
+SELECT ts::VARCHAR FROM read_parquet('{TEST_DIR}/naive.parquet', naive_timestamps_as_utc := true)
+----
+2026-01-01 12:00:00
+
+statement error
+SELECT * FROM read_parquet('{TEST_DIR}/naive.parquet', naive_timestamps_as_utc := NULL)
+----
+NULL
